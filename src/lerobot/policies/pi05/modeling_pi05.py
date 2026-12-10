@@ -16,9 +16,12 @@
 
 import builtins
 import logging
+import math
+import time
 from collections import deque
 from collections.abc import Callable
 from contextlib import nullcontext
+from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Unpack, cast
 
@@ -683,9 +686,21 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         self.gradient_checkpointing_enabled = False
 
         # Compile model if requested
-        if config.visual_cache_full_refresh and config.visual_cache_random_half:
-            raise ValueError("Choose either full-refresh or random-half visual cache")
-        if config.compile_model and (config.visual_cache_full_refresh or config.visual_cache_random_half):
+        cache_modes = (config.visual_cache_random_half_refresh, config.visual_cache_ranked_refresh)
+        if sum(cache_modes) > 1:
+            raise ValueError("Choose only one visual cache mode")
+        if config.visual_cache_max_age < 1:
+            raise ValueError("visual_cache_max_age must be positive")
+        threshold = config.visual_cache_oracle_threshold
+        if threshold is not None and (not config.visual_cache_ranked_refresh or not math.isfinite(threshold) or threshold < 0):
+            raise ValueError("The visual cache oracle requires ranked cache and a finite non-negative threshold")
+        action_threshold = config.action_oracle_threshold
+        if action_threshold is not None:
+            if threshold is None or not math.isfinite(action_threshold) or action_threshold < 0:
+                raise ValueError("The action oracle requires a visual oracle and a finite non-negative threshold")
+            if config.num_inference_steps != 10 or config.n_action_steps != 10 or self._rtc_enabled():
+                raise ValueError("The joint oracle requires 10 reference steps, 10 executed actions and RTC disabled")
+        if config.compile_model and any(cache_modes):
             raise ValueError("Visual cache requires compile_model=False")
         if config.compile_model:
             self.sample_actions = torch.compile(self.sample_actions, mode=config.compile_mode)
@@ -938,7 +953,50 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         return F.mse_loss(u_t, v_t, reduction="none")
 
-    def partial_prefix_forward(self, embeddings, attention_mask, position_ids, image_length, selected):
+    def rank_visual_tokens(self, embeddings, pad_mask, image_length):
+        """Rank valid positions using cached last-layer attention and refresh anchors."""
+        cache = self.visual_cache
+        valid = pad_mask[0, :image_length]
+        positions = torch.nonzero(valid, as_tuple=True)[0]
+        change = (embeddings[0, :image_length].float() - cache["anchor"][0].float()).norm(dim=-1)
+        image_attention = cache["image_attention"].float().clone()
+        image_attention[:, ~valid] = 0
+        image_attention.fill_diagonal_(0)
+        context = image_attention @ change
+        context = context / image_attention.sum(dim=-1).clamp_min(1e-12)
+        relevance = cache["text_attention"].float()
+        age = cache["age"][0].float()
+
+        signals = torch.stack((change, context, relevance, age))[:, positions]
+        low = signals.amin(dim=1, keepdim=True)
+        span = signals.amax(dim=1, keepdim=True) - low
+        normalized = (signals - low) / span.clamp_min(1e-12)
+        score = normalized.mean(dim=0)
+        order = torch.argsort(score, descending=True, stable=True)
+        cache["ranking"] = {
+            "positions": positions,
+            "signals": signals,
+            "score": score,
+            "order": positions[order],
+        }
+        return positions[order]
+
+    def select_ranked_visual_tokens(self, order, age, refresh_count):
+        """Refresh overdue positions first, then fill the budget in ranked order."""
+        overdue = age[0, order] >= self.config.visual_cache_max_age
+        forced = order[overdue]
+        remaining = order[~overdue]
+        if forced.numel() > refresh_count:
+            for ratio in (0.25, 0.5, 0.75, 1.0):
+                budget = math.ceil(order.numel() * ratio)
+                if budget >= forced.numel():
+                    refresh_count = budget
+                    break
+        extra_count = refresh_count - forced.numel()
+        selected = torch.cat((forced, remaining[:extra_count])).sort().values
+        return selected, forced
+
+    def partial_prefix_forward(self, embeddings, attention_mask, position_ids, image_length, selected, pad_mask=None):
         """Recompute selected image positions and all non-image positions, layer by layer."""
         language_model = self.paligemma_with_expert.paligemma.model.language_model
         other = torch.arange(image_length, embeddings.shape[1], device=embeddings.device)
@@ -968,10 +1026,18 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             full_value[:, :, selected] = value[:, :, :selected.numel()]
             result.update(full_key, full_value, index)
 
-            output, _ = modeling_gemma.eager_attention_forward(
+            output, weights = modeling_gemma.eager_attention_forward(
                 attention, query, full_key, full_value, active_mask,
                 scaling=attention.scaling, dropout=0.0,
             )
+            if self.config.visual_cache_ranked_refresh and index == language_model.config.num_hidden_layers - 1:
+                weights = weights[0].float().mean(dim=0)
+                self.visual_cache["image_attention"][selected] = weights[:selected.numel(), :image_length]
+                text_valid = pad_mask[0, image_length:]
+                text_weights = weights[selected.numel():, :image_length]
+                self.visual_cache["text_attention"] = (
+                    text_weights[text_valid].mean(dim=0) if text_valid.any() else text_weights.new_zeros(image_length)
+                )
             output = attention.o_proj(output.reshape(*hidden.shape[:-1], -1).contiguous())
             hidden = _gated_residual(residual, output, gate)
             residual = hidden
@@ -991,6 +1057,8 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         state_masks=None,
         noise=None,
         num_steps=None,
+        visual_refresh_ratio=0.5,
+        return_prefix=False,
         **kwargs: Unpack[RTCActionSelectKwargs],
     ) -> Tensor:
         """Do a full inference forward and compute the action."""
@@ -1011,7 +1079,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         else:
             noise = noise.to(device=device, dtype=torch.float32)
 
-        use_visual_cache = self.config.visual_cache_full_refresh or self.config.visual_cache_random_half
+        use_visual_cache = self.config.visual_cache_random_half_refresh or self.config.visual_cache_ranked_refresh
         if use_visual_cache:
             if bsize != 1:
                 raise ValueError("Visual cache currently supports batch size 1 only")
@@ -1030,21 +1098,20 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         self.paligemma_with_expert.paligemma.model.language_model.config._attn_implementation = "eager"  # noqa: SLF001
 
         cache = self.visual_cache if use_visual_cache else None
-        compatible = (
-            cache is not None
-            and cache["anchor"].shape == prefix_embs[:, :image_length].shape
-            and cache["anchor"].device == prefix_embs.device
-            and cache["anchor"].dtype == prefix_embs.dtype
-            and cache["prefix_length"] == prefix_embs.shape[1]
-            and torch.equal(cache["valid"], prefix_pad_masks[:, :image_length])
-            and torch.equal(cache["position_ids"], prefix_position_ids[:, :image_length])
-        )
-        if self.config.visual_cache_random_half and compatible:
+        if cache is not None:
             valid_positions = torch.nonzero(prefix_pad_masks[0, :image_length], as_tuple=True)[0]
-            order = torch.randperm(valid_positions.numel(), device=device, generator=cache["generator"])
-            selected = valid_positions[order[: (valid_positions.numel() + 1) // 2]].sort().values
+            refresh_count = math.ceil(valid_positions.numel() * visual_refresh_ratio)
+            if self.config.visual_cache_ranked_refresh:
+                order = self.rank_visual_tokens(prefix_embs, prefix_pad_masks, image_length)
+                selected, forced = self.select_ranked_visual_tokens(order, cache["age"], refresh_count)
+                cache["ranking"]["selected"] = selected
+                cache["ranking"]["forced"] = forced
+            else:
+                permutation = torch.randperm(valid_positions.numel(), device=device, generator=cache["generator"])
+                order = valid_positions[permutation]
+                selected = order[:refresh_count].sort().values
             past_key_values = self.partial_prefix_forward(
-                prefix_embs, prefix_att_2d_masks_4d, prefix_position_ids, image_length, selected
+                prefix_embs, prefix_att_2d_masks_4d, prefix_position_ids, image_length, selected, prefix_pad_masks
             )
             cache["kv"] = [
                 (layer.keys[:, :, :image_length].clone(), layer.values[:, :, :image_length].clone())
@@ -1054,15 +1121,24 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             cache["age"] += cache["valid"].long()
             cache["age"][:, selected] = 0
         else:
-            _, past_key_values = self.paligemma_with_expert.forward(
-                attention_mask=prefix_att_2d_masks_4d,
-                position_ids=prefix_position_ids,
-                past_key_values=None,
-                inputs_embeds=[prefix_embs, None],
-                use_cache=True,
-            )
+            captured = []
+            hook = None
+            if self.config.visual_cache_ranked_refresh:
+                attention = self.paligemma_with_expert.paligemma.model.language_model.layers[-1].self_attn
+                hook = attention.register_forward_hook(lambda module, inputs, output: captured.append(output[1]))
+            try:
+                _, past_key_values = self.paligemma_with_expert.forward(
+                    attention_mask=prefix_att_2d_masks_4d,
+                    position_ids=prefix_position_ids,
+                    past_key_values=None,
+                    inputs_embeds=[prefix_embs, None],
+                    use_cache=True,
+                )
+            finally:
+                if hook is not None:
+                    hook.remove()
 
-        if use_visual_cache and (not self.config.visual_cache_random_half or not compatible):
+        if use_visual_cache and cache is None:
             # Copy snapshots: denoising and later chunks must not alter this cache.
             self.visual_cache = {
                 "kv": [
@@ -1071,13 +1147,28 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                 ],
                 "anchor": prefix_embs[:, :image_length].clone(),
                 "valid": prefix_pad_masks[:, :image_length].clone(),
-                "position_ids": prefix_position_ids[:, :image_length].clone(),
                 "age": torch.zeros_like(prefix_pad_masks[:, :image_length], dtype=torch.long),
-                "prefix_length": prefix_embs.shape[1],
                 # Keep token sampling independent of the action-noise RNG.
                 "generator": torch.Generator(device=device).manual_seed(torch.initial_seed()),
             }
+            if self.config.visual_cache_ranked_refresh:
+                if not captured or captured[0] is None:
+                    raise RuntimeError("Last-layer attention weights are required for visual token ranking")
+                weights = captured[0][0].float().mean(dim=0)
+                text_valid = prefix_pad_masks[0, image_length:]
+                text_weights = weights[image_length:, :image_length]
+                self.visual_cache["image_attention"] = weights[:image_length, :image_length].clone()
+                self.visual_cache["text_attention"] = (
+                    text_weights[text_valid].mean(dim=0) if text_valid.any() else text_weights.new_zeros(image_length)
+                )
+                self.visual_cache["ranking"] = None
 
+        if return_prefix:
+            return prefix_pad_masks, past_key_values
+        return self.actions_from_prefix(prefix_pad_masks, past_key_values, noise, num_steps, **kwargs)
+
+    def actions_from_prefix(self, prefix_pad_masks, past_key_values, noise, num_steps, **kwargs):
+        """Run a complete denoising schedule using an already computed prefix."""
         rtc_mode = "guided"
         trained_prefix = trained_prefix_mask = None
         if self._rtc_enabled():
@@ -1420,6 +1511,7 @@ class PI05Policy(PreTrainedPolicy):
         share episode boundaries; independently autoresetting rows is unsupported.
         """
         self.model.visual_cache = None
+        self.model.visual_oracle = None
         self._action_queue = deque(maxlen=self.config.n_action_steps)
         self._queues = {
             ACTION: deque(maxlen=self.config.n_action_steps),
@@ -1637,17 +1729,160 @@ class PI05Policy(PreTrainedPolicy):
         states, state_masks = self._prepare_memory_states(batch)
         tokens, masks = batch[f"{OBS_LANGUAGE_TOKENS}"], batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]
 
-        # Sample actions using the model (pass through RTC kwargs, no separate state needed for PI05)
-        actions = self.model.sample_actions(
-            images, img_masks, tokens, masks, states=states, state_masks=state_masks, noise=noise, **kwargs
-        )
-
         # Unpad actions to actual action dimension
         if self.config.output_features is None:
             raise ValueError("output_features must be set (validate_features) before predicting actions")
         original_action_dim = self.config.output_features[ACTION].shape[0]
+        model_inputs = dict(states=states, state_masks=state_masks, **kwargs)
+        if self.config.action_oracle_threshold is not None:
+            actions = self.oracle_joint_actions(
+                images, img_masks, tokens, masks, noise, original_action_dim, model_inputs
+            )
+        elif self.config.visual_cache_oracle_threshold is None:
+            actions = self.model.sample_actions(images, img_masks, tokens, masks, noise=noise, **model_inputs)
+        elif self.model.visual_cache is None:
+            actions = self.model.sample_actions(images, img_masks, tokens, masks, noise=noise, **model_inputs)
+            self.model.visual_oracle = {"first_chunk": True, "ratio": 1.0, "errors": None}
+        else:
+            actions = self.oracle_visual_actions(
+                images, img_masks, tokens, masks, noise, original_action_dim, model_inputs
+            )
         actions = actions[:, :, :original_action_dim]
 
+        return actions
+
+    def oracle_joint_actions(self, images, img_masks, tokens, masks, noise, action_dim, model_inputs):
+        """Choose a visual prefix, then choose action steps from the same initial noise."""
+        device = tokens.device
+
+        def timed(call):
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            start = time.perf_counter()
+            result = call()
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            return result, (time.perf_counter() - start) * 1000
+
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        oracle_start = time.perf_counter()
+        if noise is None:
+            shape = (tokens.shape[0], self.config.chunk_size, self.config.max_action_dim)
+            noise, noise_ms = timed(lambda: self.model.sample_noise(shape, device))
+        else:
+            noise, noise_ms = timed(lambda: noise.to(device=device, dtype=torch.float32))
+
+        previous_cache = self.model.visual_cache
+        first_chunk = previous_cache is None
+        ratios = (1.0,) if first_chunk else (0.25, 0.5, 0.75, 1.0)
+        candidates = []
+        try:
+            for ratio in ratios:
+                self.model.visual_cache = deepcopy(previous_cache)
+                prefix, prefix_ms = timed(lambda: self.model.sample_actions(
+                    images, img_masks, tokens, masks, noise=noise, visual_refresh_ratio=ratio,
+                    return_prefix=True, **model_inputs,
+                ))
+                action, action_ms = timed(lambda: self.model.actions_from_prefix(*prefix, noise, 10))
+                candidates.append((prefix, action, self.model.visual_cache, prefix_ms, action_ms))
+        finally:
+            self.model.visual_cache = previous_cache
+
+        def action_error(action, reference):
+            actual = action[:, :self.config.n_action_steps, :action_dim].float()
+            expected = reference[:, :self.config.n_action_steps, :action_dim].float()
+            error = (actual - expected).square().mean().item()
+            if not math.isfinite(error):
+                raise ValueError("Non-finite action error in joint oracle")
+            return error
+
+        full_reference = candidates[-1][1]
+        visual_errors = [action_error(candidate[1], full_reference) for candidate in candidates]
+        visual_index = next(
+            (i for i, error in enumerate(visual_errors[:-1])
+             if error < self.config.visual_cache_oracle_threshold), len(ratios) - 1
+        )
+        prefix, reference, selected_cache, prefix_ms, reference_ms = candidates[visual_index]
+        steps = (2, 4, 8, 10)
+        actions = []
+        action_times = []
+        for count in steps[:-1]:
+            action, elapsed = timed(lambda: self.model.actions_from_prefix(*prefix, noise, count))
+            actions.append(action)
+            action_times.append(elapsed)
+        actions.append(reference)
+        action_times.append(reference_ms)
+        action_errors = [action_error(action, reference) for action in actions]
+        action_index = next(
+            (i for i, error in enumerate(action_errors[:-1])
+             if error < self.config.action_oracle_threshold), len(steps) - 1
+        )
+        final_error = action_error(actions[action_index], full_reference)
+        self.model.visual_cache = selected_cache
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        oracle_ms = (time.perf_counter() - oracle_start) * 1000
+        self.model.visual_oracle = {
+            "first_chunk": first_chunk, "ratio": ratios[visual_index], "errors": visual_errors,
+            "action_steps": steps[action_index], "action_errors": action_errors,
+            "final_error": final_error, "visual_ratios": ratios,
+            "prefix_ms": [candidate[3] for candidate in candidates],
+            "visual_action_ms": [candidate[4] for candidate in candidates],
+            "action_ms": action_times, "noise_ms": noise_ms, "oracle_ms": oracle_ms,
+            "selected_prefix_ms": prefix_ms, "selected_action_ms": action_times[action_index],
+        }
+        return actions[action_index]
+
+    def oracle_visual_actions(self, images, img_masks, tokens, masks, noise, action_dim, model_inputs):
+        """Evaluate all refresh ratios from the same cache and commit only the chosen branch."""
+        device = tokens.device
+
+        def synchronize():
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+
+        synchronize()
+        oracle_start = time.perf_counter()
+        ratios = (0.25, 0.5, 0.75, 1.0)
+        previous_cache = self.model.visual_cache
+        if noise is None:
+            shape = (tokens.shape[0], self.config.chunk_size, self.config.max_action_dim)
+            noise = self.model.sample_noise(shape, tokens.device)
+        synchronize()
+        noise_ms = (time.perf_counter() - oracle_start) * 1000
+        candidates = []
+        candidate_ms = []
+        try:
+            for ratio in ratios:
+                self.model.visual_cache = deepcopy(previous_cache)
+                synchronize()
+                candidate_start = time.perf_counter()
+                actions = self.model.sample_actions(
+                    images, img_masks, tokens, masks, noise=noise, visual_refresh_ratio=ratio, **model_inputs
+                )
+                synchronize()
+                candidate_ms.append((time.perf_counter() - candidate_start) * 1000)
+                candidates.append((actions, self.model.visual_cache))
+        finally:
+            self.model.visual_cache = previous_cache
+
+        reference = candidates[-1][0][:, :self.config.n_action_steps, :action_dim].float()
+        errors = [
+            (actions[:, :self.config.n_action_steps, :action_dim].float() - reference).square().mean().item()
+            for actions, _ in candidates
+        ]
+        if not all(math.isfinite(error) for error in errors):
+            raise ValueError("Non-finite action error in visual cache oracle")
+        chosen = next((i for i, error in enumerate(errors[:-1])
+                       if error < self.config.visual_cache_oracle_threshold), len(ratios) - 1)
+        actions, self.model.visual_cache = candidates[chosen]
+        synchronize()
+        oracle_ms = (time.perf_counter() - oracle_start) * 1000
+        self.model.visual_oracle = {
+            "first_chunk": False, "ratio": ratios[chosen], "errors": errors,
+            "candidate_ms": candidate_ms, "noise_ms": noise_ms, "oracle_ms": oracle_ms,
+        }
         return actions
 
     def forward(self, batch: dict[str, Tensor], reduction: str = "mean") -> tuple[Tensor, dict]:

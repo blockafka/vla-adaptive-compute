@@ -4,6 +4,7 @@
 import argparse
 from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -16,9 +17,14 @@ def main():
     parser.add_argument("--episodes", type=int, default=5, help="Episodes per task (default: 5)")
     parser.add_argument("--n-action-steps", type=int, default=10, help="Actions executed per chunk (default: 10)")
     cache = parser.add_mutually_exclusive_group()
-    cache.add_argument("--visual-cache-full-refresh", action="store_true", help="Save full-refresh visual cache (B1)")
-    cache.add_argument("--visual-cache-random-half", action="store_true", help="Refresh a random 50%% of visual tokens")
-    parser.add_argument("--no-compile", action="store_true", help="Disable compilation for B0/B1 comparisons")
+    cache.add_argument("--visual-cache-random-half-refresh", action="store_true", help="Refresh a random 50%% of visual tokens")
+    cache.add_argument("--visual-cache-ranked-refresh", action="store_true", help="Ranked refresh with a 50%% target and an age limit")
+    cache.add_argument("--visual-cache-oracle-threshold", type=float, nargs="?", const=0.08,
+                       help="Enable ideal refresh with this action MSE threshold (default when enabled: 0.08)")
+    parser.add_argument("--action-oracle-threshold", type=float,
+                        help="Enable joint oracle with this action MSE threshold; requires visual oracle")
+    parser.add_argument("--visual-cache-max-age", type=int, default=4, help="Force ranked tokens to refresh after this many misses (default: 4)")
+    parser.add_argument("--no-compile", action="store_true", help="Disable compilation for baseline comparisons")
     parser.add_argument(
         "--max-episodes-rendered", type=int, default=0,
         help="Maximum videos per task; 0 disables videos (default: 0)",
@@ -39,6 +45,22 @@ def main():
         parser.error("n-action-steps must be between 1 and 50")
     if args.max_episodes_rendered < 0:
         parser.error("max-episodes-rendered must be non-negative")
+    if args.visual_cache_max_age < 1:
+        parser.error("visual-cache-max-age must be positive")
+    if args.visual_cache_oracle_threshold is not None and (
+        not math.isfinite(args.visual_cache_oracle_threshold) or args.visual_cache_oracle_threshold < 0
+    ):
+        parser.error("visual-cache-oracle-threshold must be finite and non-negative")
+    if args.action_oracle_threshold is not None and (
+        args.visual_cache_oracle_threshold is None or not math.isfinite(args.action_oracle_threshold)
+        or args.action_oracle_threshold < 0
+    ):
+        parser.error("action-oracle-threshold requires a visual oracle and a finite non-negative value")
+    if args.action_oracle_threshold is not None and args.n_action_steps != 10:
+        parser.error("the joint oracle requires --n-action-steps=10")
+    use_oracle = args.visual_cache_oracle_threshold is not None
+    use_ranked_cache = args.visual_cache_ranked_refresh or use_oracle
+    use_visual_cache = args.visual_cache_random_half_refresh or use_ranked_cache
 
     repo_dir = Path(__file__).resolve().parents[1]
     work_dir = repo_dir.parent
@@ -99,11 +121,16 @@ def main():
                 "--eval.batch_size=1",
                 f"--output_dir={worker_dir}",
             ]
-            if args.visual_cache_full_refresh:
-                command.append("--policy.visual_cache_full_refresh=true")
-            if args.visual_cache_random_half:
-                command.append("--policy.visual_cache_random_half=true")
-            if args.no_compile or args.visual_cache_full_refresh or args.visual_cache_random_half:
+            if args.visual_cache_random_half_refresh:
+                command.append("--policy.visual_cache_random_half_refresh=true")
+            if use_ranked_cache:
+                command.append("--policy.visual_cache_ranked_refresh=true")
+                command.append(f"--policy.visual_cache_max_age={args.visual_cache_max_age}")
+            if use_oracle:
+                command.append(f"--policy.visual_cache_oracle_threshold={args.visual_cache_oracle_threshold}")
+            if args.action_oracle_threshold is not None:
+                command.append(f"--policy.action_oracle_threshold={args.action_oracle_threshold}")
+            if args.no_compile or use_visual_cache:
                 command.append("--policy.compile_model=false")
             log_path = output_dir / f"{device.replace(':', '_')}.log"
             print(f"{device}: tasks {assigned}, log: {log_path}", flush=True)

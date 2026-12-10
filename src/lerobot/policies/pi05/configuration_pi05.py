@@ -100,10 +100,15 @@ class PI05Config(PreTrainedConfig):
     # Training settings
     gradient_checkpointing: bool = False  # Enable gradient checkpointing for memory optimization
     compile_model: bool = False  # Whether to use torch.compile for model optimization
-    visual_cache_full_refresh: bool = False  # Save visual KV after each full prefix computation
-    visual_cache_random_half: bool = False  # Reuse a random half of valid visual positions
     compile_mode: str = "max-autotune"  # Torch compile mode
     device: str | None = None  # Device to use for the model (None = auto-detect)
+
+    # Visual cache experiment
+    visual_cache_random_half_refresh: bool = False  # Reuse a random half of valid visual positions
+    visual_cache_ranked_refresh: bool = False  # Refresh ranked visual positions; default ratio is 50%
+    visual_cache_max_age: int = 4  # Force ranked tokens to refresh after this many missed refreshes
+    visual_cache_oracle_threshold: float | None = None  # None disables the oracle
+    action_oracle_threshold: float | None = None  # Enable joint oracle with an explicit action MSE threshold
 
     # Finetuning settings
     freeze_vision_encoder: bool = False  # Freeze only the vision encoder

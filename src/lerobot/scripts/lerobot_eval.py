@@ -360,6 +360,48 @@ def rollout(
                     csv.writer(timing_file).writerow(
                         [chunk_timing_task, chunk_timing_episode, chunk_id, elapsed_ms]
                     )
+                model = getattr(policy, "model", None)
+                cache = getattr(model, "visual_cache", None)
+                if cache is not None and getattr(policy.config, "visual_cache_ranked_refresh", False):
+                    ranking = cache["ranking"]
+                    record = {"task": chunk_timing_task, "episode": chunk_timing_episode, "chunk_id": chunk_id}
+                    record["max_age"] = policy.config.visual_cache_max_age
+                    if ranking is None:
+                        refreshed = int(cache["valid"].sum())
+                        record.update({"full_refresh": True, "target_ratio": 1.0, "refreshed": refreshed, "actual_ratio": 1.0})
+                    else:
+                        record.update({key: value.cpu().tolist() for key, value in ranking.items()})
+                        refreshed = len(record["selected"])
+                        valid_count = len(record["positions"])
+                        target_ratio = model.visual_oracle["ratio"] if policy.config.visual_cache_oracle_threshold is not None else 0.5
+                        record.update({"full_refresh": False, "target_ratio": target_ratio, "refreshed": refreshed,
+                                       "actual_ratio": refreshed / valid_count})
+                    with chunk_timing_path.with_name("visual_ranking.jsonl").open("a") as ranking_file:
+                        ranking_file.write(json.dumps(record) + "\n")
+                    if policy.config.visual_cache_oracle_threshold is not None:
+                        oracle = {"task": chunk_timing_task, "episode": chunk_timing_episode, "chunk_id": chunk_id}
+                        oracle.update(model.visual_oracle)
+                        oracle["threshold"] = policy.config.visual_cache_oracle_threshold
+                        oracle["actual_ratio"] = record["actual_ratio"]
+                        if policy.config.action_oracle_threshold is not None:
+                            oracle["action_threshold"] = policy.config.action_oracle_threshold
+                            oracle["actual_latency_ms"] = elapsed_ms
+                            oracle["estimated_latency_ms"] = (
+                                elapsed_ms - oracle["oracle_ms"] + oracle["noise_ms"]
+                                + oracle["selected_prefix_ms"] + oracle["selected_action_ms"]
+                            )
+                        elif oracle["first_chunk"]:
+                            oracle["estimated_latency_ms"] = elapsed_ms
+                        else:
+                            ratios = (0.25, 0.5, 0.75, 1.0)
+                            chosen = ratios.index(oracle["ratio"])
+                            # Exclude oracle-only copies and comparisons, then add the chosen branch.
+                            oracle["estimated_latency_ms"] = (
+                                elapsed_ms - oracle["oracle_ms"] + oracle["noise_ms"]
+                                + oracle["candidate_ms"][chosen]
+                            )
+                        with chunk_timing_path.with_name("visual_oracle.jsonl").open("a") as oracle_file:
+                            oracle_file.write(json.dumps(oracle) + "\n")
                 chunk_id += 1
 
             # Apply the next action.
