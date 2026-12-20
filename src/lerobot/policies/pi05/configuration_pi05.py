@@ -111,6 +111,7 @@ class PI05Config(PreTrainedConfig):
     action_oracle_threshold: float | None = None  # Enable joint oracle with an explicit action MSE threshold
 
     # Finetuning settings
+    shallow_lora: bool = False  # Use shallow prefix and action expert with LoRA
     freeze_vision_encoder: bool = False  # Freeze only the vision encoder
     train_expert_only: bool = False  # Freeze entire VLM, train only action expert and projections
 

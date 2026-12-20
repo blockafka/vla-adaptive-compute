@@ -6,9 +6,9 @@ import time
 from datetime import datetime
 
 # 按本机时间填写；命令在运行本脚本时所在的目录执行。
-START_TIME = "2026-12-10 11:00:00"
-END_TIME = "2026-12-10 23:00:00"
-COMMAND = "bash /home/fyp/work/iros2027/work/lerobot/fyp_scripts/run_ranked_vs_random_50.sh"
+START_TIME = "2026-12-19 00:00:00"
+END_TIME = "2026-12-19 23:00:00"
+COMMAND = "bash train_pi05_shallow_lora.sh"
 
 def four_gpus_idle():
     gpu_output = subprocess.check_output(

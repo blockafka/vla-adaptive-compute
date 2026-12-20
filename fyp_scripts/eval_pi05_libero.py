@@ -25,6 +25,7 @@ def main():
                         help="Enable joint oracle with this action MSE threshold; requires visual oracle")
     parser.add_argument("--visual-cache-max-age", type=int, default=4, help="Force ranked tokens to refresh after this many misses (default: 4)")
     parser.add_argument("--no-compile", action="store_true", help="Disable compilation for baseline comparisons")
+    parser.add_argument("--compare-lora", type=Path, help="Compare this LoRA adapter with the full policy")
     parser.add_argument(
         "--max-episodes-rendered", type=int, default=0,
         help="Maximum videos per task; 0 disables videos (default: 0)",
@@ -61,14 +62,27 @@ def main():
     use_oracle = args.visual_cache_oracle_threshold is not None
     use_ranked_cache = args.visual_cache_ranked_refresh or use_oracle
     use_visual_cache = args.visual_cache_random_half_refresh or use_ranked_cache
+    if args.compare_lora:
+        if not (args.compare_lora / "adapter_config.json").is_file():
+            parser.error("--compare-lora must point to a directory containing adapter_config.json")
+        if use_visual_cache or args.n_action_steps != 10:
+            parser.error("--compare-lora requires visual cache disabled and --n-action-steps=10")
 
     repo_dir = Path(__file__).resolve().parents[1]
     work_dir = repo_dir.parent
+    if args.compare_lora:
+        adapter_config = json.loads((args.compare_lora / "adapter_config.json").read_text())
+        base_model = Path(adapter_config["base_model_name_or_path"]).resolve()
+        if base_model != (work_dir / "model" / "pi05_libero_finetuned_v044").resolve():
+            parser.error("LoRA adapter was trained on a different base model")
     env_dir = work_dir / "env" / "lerobot-pi05"
     env = os.environ.copy()
+    env.pop("FYP_LORA_ADAPTER", None)
     env["LIBERO_CONFIG_PATH"] = str(env_dir / "etc" / "libero")
     env["MUJOCO_GL"] = "egl"
     env["HF_HUB_CACHE"] = str(work_dir / "model" / "huggingface" / "hub")
+    if args.compare_lora:
+        env["FYP_LORA_ADAPTER"] = str(args.compare_lora.resolve())
 
     python = env_dir / "bin" / "python"
     if Path(sys.executable).resolve() != python.resolve():
@@ -130,8 +144,14 @@ def main():
                 command.append(f"--policy.visual_cache_oracle_threshold={args.visual_cache_oracle_threshold}")
             if args.action_oracle_threshold is not None:
                 command.append(f"--policy.action_oracle_threshold={args.action_oracle_threshold}")
-            if args.no_compile or use_visual_cache:
+            if args.no_compile or use_visual_cache or args.compare_lora:
                 command.append("--policy.compile_model=false")
+            if args.compare_lora:
+                command.extend([
+                    "--policy.shallow_lora=true",
+                    "--policy.gradient_checkpointing=false",
+                    "--policy.num_inference_steps=10",
+                ])
             log_path = output_dir / f"{device.replace(':', '_')}.log"
             print(f"{device}: tasks {assigned}, log: {log_path}", flush=True)
             with log_path.open("w") as log:

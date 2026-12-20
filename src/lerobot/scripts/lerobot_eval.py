@@ -234,6 +234,17 @@ def rollout(
         timing_device = torch.device(policy.config.device)
         chunk_id = 0
 
+    action_comparison = None
+    if os.environ.get("FYP_LORA_ADAPTER"):
+        from lerobot.policies.pi05.action_comparison import ActionComparison
+
+        if env.num_envs != 1 or chunk_timing_path is None or not isinstance(policy, PeftModel):
+            raise ValueError("LoRA action comparison requires a PEFT policy, chunk output and batch_size=1")
+        action_comparison = ActionComparison(
+            policy, chunk_timing_path.with_name("action_comparison.jsonl"),
+            chunk_timing_task, chunk_timing_episode,
+        )
+
     # Reset the policy, its processors and the environments. The processors matter: a step that
     # latches per-episode state -- e.g. ``RelativeActionsProcessorStep``'s cached anchor -- would
     # otherwise carry the previous batch of episodes' value into this one.
@@ -338,8 +349,12 @@ def rollout(
 
             observation = preprocessor(observation)
             with torch.inference_mode():
+                selected_action = (
+                    action_comparison.select_action(observation)
+                    if action_comparison is not None else policy.select_action(observation)
+                )
                 action = transition_to_policy_action(
-                    policy_output_to_transition(policy.select_action(observation))
+                    policy_output_to_transition(selected_action)
                 )
             if predicted_latents_callback is not None:
                 predicted_latents_callback(policy)
@@ -444,6 +459,9 @@ def rollout(
             # Use the same boundary in the recorded datasets and returned transitions.
             if step + 1 == max_steps:
                 episode_ends = np.ones_like(episode_ends, dtype=bool)
+
+            if action_comparison is not None:
+                action_comparison.finish_step(bool(episode_ends[0]))
 
             if recording_datasets is not None and raw_observation is not None:
                 for env_idx in range(env.num_envs):
@@ -937,6 +955,11 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
         env_cfg=cfg.env,
         rename_map=cfg.rename_map,
     )
+
+    adapter_path = os.environ.get("FYP_LORA_ADAPTER")
+    if adapter_path:
+        require_package("peft", extra="peft")
+        policy = PeftModel.from_pretrained(policy, adapter_path)
 
     policy.eval()
 

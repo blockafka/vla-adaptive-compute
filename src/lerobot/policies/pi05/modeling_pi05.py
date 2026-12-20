@@ -81,6 +81,15 @@ from ..rtc.modeling_rtc import RTCProcessor
 from .configuration_pi05 import DEFAULT_IMAGE_SIZE, PI05Config
 from .memory import encode_video_with_mem, sample_observation_history
 
+SHALLOW_LAYERS = (2, 5, 8, 11, 14, 17)  # Zero-based indices shared by the prefix and action expert.
+_SHALLOW_LAYER_PATTERN = "|".join(str(index) for index in SHALLOW_LAYERS)
+_SHALLOW_PREFIX_OUTPUT_LAYERS = "|".join(str(index) for index in SHALLOW_LAYERS[:-1])
+SHALLOW_LORA_TARGETS = (
+    rf".*\.(gemma_expert\.model\.layers\.({_SHALLOW_LAYER_PATTERN})\.self_attn\.(q|k|v|o)_proj"
+    rf"|paligemma\.model\.language_model\.layers\.({_SHALLOW_LAYER_PATTERN})\.self_attn\.(k|v)_proj"
+    rf"|paligemma\.model\.language_model\.layers\.({_SHALLOW_PREFIX_OUTPUT_LAYERS})\.self_attn\.(q|o)_proj)"
+)
+
 
 def _prepare_trained_rtc_prefix(
     x_t: Tensor,
@@ -524,6 +533,8 @@ class PaliGemmaWithExpertModel(
         suppress_prefix_grads: bool = False,
         attention_fn: JointAttentionFn | None = None,
         norm_backend=None,
+        prefix_layer_indices: tuple[int, ...] | None = None,
+        expert_layer_indices: tuple[int, ...] | None = None,
     ):
         """Run the prefix, the suffix, or both streams through the joint layers.
 
@@ -542,6 +553,7 @@ class PaliGemmaWithExpertModel(
                 past_key_values=past_key_values,
                 use_cache=use_cache,
                 adarms_cond=adarms_cond[0] if adarms_cond is not None else None,
+                layer_indices=prefix_layer_indices,
             )
             prefix_past_key_values = prefix_output.past_key_values
             prefix_output = prefix_output.last_hidden_state
@@ -554,6 +566,7 @@ class PaliGemmaWithExpertModel(
                 past_key_values=past_key_values,
                 use_cache=use_cache,
                 adarms_cond=adarms_cond[1] if adarms_cond is not None else None,
+                layer_indices=expert_layer_indices,
             )
             suffix_output = suffix_output.last_hidden_state
             prefix_output = None
@@ -652,6 +665,13 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         self.config = config
         self.rtc_processor = rtc_processor
 
+        cache_modes = (config.visual_cache_random_half_refresh, config.visual_cache_ranked_refresh)
+        if config.shallow_lora:
+            if any(cache_modes) or self._rtc_enabled() or config.rtc_training_max_delay:
+                raise ValueError("Shallow action LoRA requires full prefix refresh and RTC disabled")
+            if config.gradient_checkpointing:
+                raise ValueError("Shallow action LoRA requires gradient_checkpointing=False to build the prefix KV")
+
         paligemma_config = get_gemma_config(config.paligemma_variant)
         action_expert_config = get_gemma_config(config.action_expert_variant)
 
@@ -686,7 +706,6 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         self.gradient_checkpointing_enabled = False
 
         # Compile model if requested
-        cache_modes = (config.visual_cache_random_half_refresh, config.visual_cache_ranked_refresh)
         if sum(cache_modes) > 1:
             raise ValueError("Choose only one visual cache mode")
         if config.visual_cache_max_age < 1:
@@ -758,6 +777,13 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             scale=self.config.time_sampling_scale,
             offset=self.config.time_sampling_offset,
         )
+
+    def shallow_adapter_enabled(self) -> bool:
+        if not self.config.shallow_lora:
+            return False
+        expert = self.paligemma_with_expert.gemma_expert.model
+        projection = expert.layers[SHALLOW_LAYERS[0]].self_attn.q_proj
+        return not getattr(projection, "disable_adapters", True)
 
     def _embed_one_image(self, img: torch.Tensor, img_mask: torch.Tensor) -> torch.Tensor:
         """Embed a single camera; ``(B,T,C,H,W)`` inputs take the MEM video path."""
@@ -907,6 +933,29 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         x_t, u_t, model_time = make_flow_matching_inputs(
             actions, noise, time, convention=FlowConvention.NOISE_AT_ONE, prefix_mask=prefix_mask
         )
+        if self.config.shallow_lora:
+            if not self.shallow_adapter_enabled():
+                raise ValueError("Enable PEFT LoRA adapters to train the shallow action path")
+            # 因为这部分使用的是冻结的权重
+            with torch.no_grad():
+                prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
+                    images, img_masks, tokens, masks, states, state_masks
+                )
+            prefix_mask = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+            prefix_mask = self._prepare_attention_masks_4d(prefix_mask)
+            positions = torch.cumsum(prefix_pad_masks, dim=1) - 1
+            self.paligemma_with_expert.paligemma.model.language_model.config._attn_implementation = "eager"
+            _, past_key_values = self.paligemma_with_expert.forward(
+                attention_mask=prefix_mask,
+                position_ids=positions,
+                inputs_embeds=[prefix_embs, None],
+                use_cache=True,
+                prefix_layer_indices=SHALLOW_LAYERS,
+            )
+            velocity = self.denoise_step(
+                prefix_pad_masks, past_key_values, x_t, model_time, expert_layer_indices=SHALLOW_LAYERS
+            )
+            return F.mse_loss(u_t, velocity, reduction="none")
 
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
             images, img_masks, tokens, masks, states, state_masks
@@ -1133,6 +1182,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                     past_key_values=None,
                     inputs_embeds=[prefix_embs, None],
                     use_cache=True,
+                    prefix_layer_indices=SHALLOW_LAYERS if self.shallow_adapter_enabled() else None,
                 )
             finally:
                 if hook is not None:
@@ -1165,6 +1215,12 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         if return_prefix:
             return prefix_pad_masks, past_key_values
+        if self.shallow_adapter_enabled():
+            timestep = noise.new_ones(bsize)
+            velocity = self.denoise_step(
+                prefix_pad_masks, past_key_values, noise, timestep, expert_layer_indices=SHALLOW_LAYERS
+            )
+            return noise - velocity
         return self.actions_from_prefix(prefix_pad_masks, past_key_values, noise, num_steps, **kwargs)
 
     def actions_from_prefix(self, prefix_pad_masks, past_key_values, noise, num_steps, **kwargs):
@@ -1216,6 +1272,8 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         past_key_values,
         x_t,
         timestep,
+        *,
+        expert_layer_indices: tuple[int, ...] | None = None,
     ):
         """Apply one denoising step of the noise `x_t` at a given timestep."""
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(x_t, timestep)
@@ -1234,7 +1292,11 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         full_att_2d_masks_4d = self._prepare_attention_masks_4d(full_att_2d_masks)
         self.paligemma_with_expert.gemma_expert.model.config._attn_implementation = "eager"  # noqa: SLF001
 
-        past_key_values = clone_past_key_values(past_key_values)
+        if expert_layer_indices is None:
+            past_key_values = clone_past_key_values(past_key_values)
+        else:
+            # A fresh dynamic cache appends suffix keys without modifying the prefix tensors.
+            past_key_values = DynamicCache(tuple(past_key_values))
         outputs_embeds, _ = self.paligemma_with_expert.forward(
             attention_mask=full_att_2d_masks_4d,
             position_ids=position_ids,
@@ -1242,6 +1304,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             inputs_embeds=[None, suffix_embs],
             use_cache=False,
             adarms_cond=[None, adarms_cond],
+            expert_layer_indices=expert_layer_indices,
         )
 
         suffix_out = outputs_embeds[1]
@@ -1902,7 +1965,11 @@ class PI05Policy(PreTrainedPolicy):
         actions = self.prepare_action(batch)
 
         noise = self.model.sample_noise(actions.shape, actions.device)
-        time = self.model.sample_time(actions.shape[0], actions.device)
+        if self.config.shallow_lora:
+            # At t=1, the native velocity MSE equals the action MSE after one Euler step.
+            time = noise.new_ones(actions.shape[0])
+        else:
+            time = self.model.sample_time(actions.shape[0], actions.device)
         prefix_mask = _sample_training_rtc_prefix_mask(
             actions.shape[0],
             actions.shape[1],
@@ -1929,25 +1996,30 @@ class PI05Policy(PreTrainedPolicy):
             raise ValueError("output_features must be set (validate_features) before computing the loss")
         original_action_dim = self.config.output_features[ACTION].shape[0]
         losses = losses[:, :, :original_action_dim]
+        excluded_actions = prefix_mask
+        if self.config.shallow_lora:
+            excluded_actions = batch.get(f"{ACTION}_is_pad")
 
-        if prefix_mask is None:
+        if excluded_actions is None:
             loss_per_dim = losses.mean(dim=(0, 1))
         else:
-            postfix_mask = (~prefix_mask).unsqueeze(-1).expand_as(losses)
-            loss_per_dim = (losses * postfix_mask).sum(dim=(0, 1)) / postfix_mask.sum(dim=(0, 1)).clamp(min=1)
+            valid_actions = (~excluded_actions).unsqueeze(-1).expand_as(losses)
+            loss_per_dim = (losses * valid_actions).sum(dim=(0, 1)) / valid_actions.sum(dim=(0, 1)).clamp(min=1)
         loss_dict = {"loss_per_dim": loss_per_dim.detach().cpu().numpy().tolist()}
 
         if reduction == "none":
-            per_sample_loss = _reduce_training_rtc_loss(losses, prefix_mask, reduction="none")
+            per_sample_loss = _reduce_training_rtc_loss(losses, excluded_actions, reduction="none")
             loss_dict["loss"] = per_sample_loss.mean().item()
             return per_sample_loss, loss_dict
 
-        loss = _reduce_training_rtc_loss(losses, prefix_mask, reduction="mean")
+        loss = _reduce_training_rtc_loss(losses, excluded_actions, reduction="mean")
         loss_dict["loss"] = loss.item()
         return loss, loss_dict
 
     def _get_default_peft_targets(self) -> dict[str, Any]:
         """Return default PEFT target modules for PI0.5 fine-tuning."""
+        if self.config.shallow_lora:
+            return {"target_modules": SHALLOW_LORA_TARGETS}
         # Unlike pi0, PI05Pytorch has no `state_proj`: state only enters the model through the
         # MEM-gated `proprio_history_proj` (handled separately below via `modules_to_save`).
         common_projections = "action_in_proj|action_out_proj|time_mlp_in|time_mlp_out"
@@ -1961,3 +2033,13 @@ class PI05Policy(PreTrainedPolicy):
             "target_modules": target_modules,
             "modules_to_save": modules_to_save,
         }
+
+    def _validate_peft_config(self, peft_config: Any) -> None:
+        super()._validate_peft_config(peft_config)
+        if self.config.shallow_lora and (
+            peft_config.peft_type != "LORA"
+            or peft_config.target_modules != SHALLOW_LORA_TARGETS
+            or peft_config.modules_to_save
+            or peft_config.bias != "none"
+        ):
+            raise ValueError("Shallow action LoRA requires the default targets and frozen base weights")

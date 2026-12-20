@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -237,6 +238,7 @@ class PiGemmaModel(GemmaModel):
         output_hidden_states: bool | None = None,
         cache_position: torch.LongTensor | None = None,
         adarms_cond: torch.Tensor | None = None,
+        layer_indices: tuple[int, ...] | None = None,
         **kwargs,
     ) -> BaseModelOutputWithPast:
         """
@@ -303,7 +305,12 @@ class PiGemmaModel(GemmaModel):
         all_hidden_states: tuple[torch.Tensor, ...] | None = () if output_hidden_states else None
         all_self_attns: tuple[torch.Tensor, ...] | None = () if output_attentions else None
 
-        for decoder_layer in self.layers[: self.config.num_hidden_layers]:
+        decoder_layers: Iterable[nn.Module]
+        if layer_indices is None:
+            decoder_layers = self.layers[: self.config.num_hidden_layers]
+        else:
+            decoder_layers = [self.layers[index] for index in layer_indices]
+        for decoder_layer in decoder_layers:
             if all_hidden_states is not None:
                 all_hidden_states += (hidden_states,)
 
