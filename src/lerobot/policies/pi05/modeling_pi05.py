@@ -710,6 +710,8 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             raise ValueError("Choose only one visual cache mode")
         if config.visual_cache_max_age < 1:
             raise ValueError("visual_cache_max_age must be positive")
+        if config.shallow_lora_num_inference_steps < 1:
+            raise ValueError("shallow_lora_num_inference_steps must be positive")
         threshold = config.visual_cache_oracle_threshold
         if threshold is not None and (not config.visual_cache_ranked_refresh or not math.isfinite(threshold) or threshold < 0):
             raise ValueError("The visual cache oracle requires ranked cache and a finite non-negative threshold")
@@ -1216,11 +1218,14 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         if return_prefix:
             return prefix_pad_masks, past_key_values
         if self.shallow_adapter_enabled():
-            timestep = noise.new_ones(bsize)
-            velocity = self.denoise_step(
-                prefix_pad_masks, past_key_values, noise, timestep, expert_layer_indices=SHALLOW_LAYERS
+            return euler_integrate(
+                lambda x, t: self.denoise_step(
+                    prefix_pad_masks, past_key_values, x, t, expert_layer_indices=SHALLOW_LAYERS
+                ),
+                noise,
+                self.config.shallow_lora_num_inference_steps,
+                precompute_times=self.precompute_denoise_times,
             )
-            return noise - velocity
         return self.actions_from_prefix(prefix_pad_masks, past_key_values, noise, num_steps, **kwargs)
 
     def actions_from_prefix(self, prefix_pad_masks, past_key_values, noise, num_steps, **kwargs):

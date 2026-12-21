@@ -26,6 +26,8 @@ def main():
     parser.add_argument("--visual-cache-max-age", type=int, default=4, help="Force ranked tokens to refresh after this many misses (default: 4)")
     parser.add_argument("--no-compile", action="store_true", help="Disable compilation for baseline comparisons")
     parser.add_argument("--compare-lora", type=Path, help="Compare this LoRA adapter with the full policy")
+    parser.add_argument("--shallow-inference-steps", type=int, default=10,
+                        help="Denoising steps for the shallow LoRA path (default: 10)")
     parser.add_argument(
         "--max-episodes-rendered", type=int, default=0,
         help="Maximum videos per task; 0 disables videos (default: 0)",
@@ -42,6 +44,8 @@ def main():
 
     if args.episodes < 1:
         parser.error("episodes must be positive")
+    if args.shallow_inference_steps < 1:
+        parser.error("shallow-inference-steps must be positive")
     if not 1 <= args.n_action_steps <= 50:
         parser.error("n-action-steps must be between 1 and 50")
     if args.max_episodes_rendered < 0:
@@ -151,6 +155,7 @@ def main():
                     "--policy.shallow_lora=true",
                     "--policy.gradient_checkpointing=false",
                     "--policy.num_inference_steps=10",
+                    f"--policy.shallow_lora_num_inference_steps={args.shallow_inference_steps}",
                 ])
             log_path = output_dir / f"{device.replace(':', '_')}.log"
             print(f"{device}: tasks {assigned}, log: {log_path}", flush=True)

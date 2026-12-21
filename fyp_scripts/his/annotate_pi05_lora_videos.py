@@ -58,7 +58,7 @@ def annotate_video(video_path, rows, output_path):
 
 
 def main():
-    repo_dir = Path(__file__).resolve().parents[1]
+    repo_dir = Path(__file__).resolve().parents[2]
     logs = sorted((repo_dir / "outputs/eval").glob("lora_checkpoints_*.log"))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", nargs="?", type=Path, default=logs[-1] if logs else None)
@@ -71,7 +71,9 @@ def main():
     checkpoint = None
     for line in args.log.read_text().splitlines():
         if line.startswith("正在测试："):
-            checkpoint = Path(line.removeprefix("正在测试：")).parent.name
+            adapter, denoise_steps = line.removeprefix("正在测试：").rsplit("，去噪步数：", 1)
+            checkpoint = Path(adapter).parent.name
+            denoise_steps = int(denoise_steps)
         elif line.startswith("Evaluation complete. Results: "):
             if checkpoint is None:
                 raise ValueError("结果目录没有对应的 checkpoint")
@@ -83,7 +85,9 @@ def main():
             records = video.parents[2] / "action_comparison.jsonl"
             rows = [json.loads(line) for line in records.read_text().splitlines()]
             rows = [row for row in rows if row["task"] == "libero_object/9" and row["episode"] == 0]
-            output = output_dir / f"lora_{checkpoint}_chunks.mp4"
+            if not rows or any(row["shallow_inference_steps"] != denoise_steps for row in rows):
+                raise ValueError(f"动作记录缺失或去噪步数不一致：{records}")
+            output = output_dir / f"lora_{checkpoint}_denoise_{denoise_steps}_chunks.mp4"
             annotate_video(video, rows, output)
             print(output)
             checkpoint = None

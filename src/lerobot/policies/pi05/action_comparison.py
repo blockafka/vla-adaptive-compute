@@ -43,6 +43,7 @@ class ActionComparison:
             "episode": self.episode,
             "chunk_id": self.chunk_id,
             "executed_steps": self.executed,
+            "shallow_inference_steps": self.policy.config.shallow_lora_num_inference_steps,
             "full_actions": full.tolist(),
             "shallow_actions": shallow.tolist(),
             "mse": (full - shallow).square().mean().item(),

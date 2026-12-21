@@ -112,6 +112,7 @@ class PI05Config(PreTrainedConfig):
 
     # Finetuning settings
     shallow_lora: bool = False  # Use shallow prefix and action expert with LoRA
+    shallow_lora_num_inference_steps: int = 10  # Denoising steps for the shallow path
     freeze_vision_encoder: bool = False  # Freeze only the vision encoder
     train_expert_only: bool = False  # Freeze entire VLM, train only action expert and projections
 
