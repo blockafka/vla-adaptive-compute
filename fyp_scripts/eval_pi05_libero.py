@@ -26,8 +26,11 @@ def main():
     parser.add_argument("--visual-cache-max-age", type=int, default=4, help="Force ranked tokens to refresh after this many misses (default: 4)")
     parser.add_argument("--no-compile", action="store_true", help="Disable compilation for baseline comparisons")
     parser.add_argument("--compare-lora", type=Path, help="Compare this LoRA adapter with the full policy")
-    parser.add_argument("--shallow-inference-steps", type=int, default=10,
-                        help="Denoising steps for the shallow LoRA path (default: 10)")
+    oracle = parser.add_mutually_exclusive_group()
+    oracle.add_argument("--lora-oracle-threshold", type=float, help="Choose the shallow path when action MSE is at most this value")
+    oracle.add_argument("--lora-full-baseline", action="store_true", help="Measure the full path using the same LoRA evaluation setup")
+    parser.add_argument("--shallow-inference-steps", type=int,
+                        help="Shallow denoising steps (default: 1 for oracle, otherwise 10)")
     parser.add_argument(
         "--max-episodes-rendered", type=int, default=0,
         help="Maximum videos per task; 0 disables videos (default: 0)",
@@ -41,6 +44,12 @@ def main():
     devices.add_argument("--devices", nargs="+", help="Devices, e.g. cuda:2 cuda:3 (default: all visible GPUs)")
     devices.add_argument("--device", help="Single device, e.g. cuda:2")
     args = parser.parse_args()
+
+    oracle_experiment = args.lora_oracle_threshold is not None or args.lora_full_baseline
+    if args.shallow_inference_steps is None:
+        args.shallow_inference_steps = 1 if oracle_experiment else 10
+    if oracle_experiment and args.shallow_inference_steps != 1:
+        parser.error("the LoRA oracle experiment requires --shallow-inference-steps=1")
 
     if args.episodes < 1:
         parser.error("episodes must be positive")
@@ -66,6 +75,12 @@ def main():
     use_oracle = args.visual_cache_oracle_threshold is not None
     use_ranked_cache = args.visual_cache_ranked_refresh or use_oracle
     use_visual_cache = args.visual_cache_random_half_refresh or use_ranked_cache
+    if args.lora_oracle_threshold is not None and (
+        not math.isfinite(args.lora_oracle_threshold) or args.lora_oracle_threshold < 0
+    ):
+        parser.error("lora-oracle-threshold must be finite and non-negative")
+    if (args.lora_oracle_threshold is not None or args.lora_full_baseline) and not args.compare_lora:
+        parser.error("LoRA oracle and baseline require --compare-lora")
     if args.compare_lora:
         if not (args.compare_lora / "adapter_config.json").is_file():
             parser.error("--compare-lora must point to a directory containing adapter_config.json")
@@ -82,11 +97,16 @@ def main():
     env_dir = work_dir / "env" / "lerobot-pi05"
     env = os.environ.copy()
     env.pop("FYP_LORA_ADAPTER", None)
+    env.pop("FYP_LORA_ORACLE", None)
     env["LIBERO_CONFIG_PATH"] = str(env_dir / "etc" / "libero")
     env["MUJOCO_GL"] = "egl"
     env["HF_HUB_CACHE"] = str(work_dir / "model" / "huggingface" / "hub")
     if args.compare_lora:
         env["FYP_LORA_ADAPTER"] = str(args.compare_lora.resolve())
+    if args.lora_oracle_threshold is not None:
+        env["FYP_LORA_ORACLE"] = str(args.lora_oracle_threshold)
+    elif args.lora_full_baseline:
+        env["FYP_LORA_ORACLE"] = "baseline"
 
     python = env_dir / "bin" / "python"
     if Path(sys.executable).resolve() != python.resolve():

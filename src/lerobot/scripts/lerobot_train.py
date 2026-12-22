@@ -69,6 +69,7 @@ from lerobot.datasets import (
     compute_sampler_state,
 )
 from lerobot.datasets.factory import make_train_eval_datasets
+from lerobot.datasets.sampler import ScoredFrameSampler
 from lerobot.datasets.multi_dataset import MultiLeRobotDataset
 from lerobot.distributed import (
     ParallelDims,
@@ -360,7 +361,17 @@ def make_dataloaders(
         # BatchSamplerShard without needing a `generator` attribute to synchronize an RNG, and
         # resume is sample-exact.
         shuffle = False
-        sampler = EpisodeAwareSampler(
+        sampler_type = ScoredFrameSampler if cfg.frame_scores_path else EpisodeAwareSampler
+        score_args = {}
+        if cfg.frame_scores_path:
+            if active_cfg.pretrained_path is None:
+                raise ValueError("Frame score training requires the scored adapter as policy.path")
+            score_args = {
+                "scores_path": cfg.frame_scores_path,
+                "fraction": cfg.frame_score_fraction,
+                "adapter_path": active_cfg.pretrained_path,
+            }
+        sampler = sampler_type(
             dataset.meta.episodes["dataset_from_index"],
             dataset.meta.episodes["dataset_to_index"],
             episode_indices_to_use=dataset.episodes,
@@ -369,6 +380,7 @@ def make_dataloaders(
             shuffle=True,
             seed=cfg.seed if cfg.seed is not None else 0,
             absolute_to_relative_idx=dataset.absolute_to_relative_idx,
+            **score_args,
         )
         if cfg.resume and step > 0:
             if cfg.checkpoint_path is None:
@@ -404,6 +416,8 @@ def make_dataloaders(
                     f"sample {sampler_state['start_index']}"
                 )
     else:
+        if cfg.frame_scores_path:
+            raise ValueError("Frame score training requires a non-streaming dataset")
         shuffle = True
         sampler = None
         # Each DataLoader worker owns a frame-balanced part of the rank's episodes, with its own

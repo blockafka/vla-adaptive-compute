@@ -3,7 +3,7 @@ set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_dir="$(cd -- "$script_dir/.." && pwd)"
-checkpoint="$repo_dir/outputs/train/pi05_shallow_lora_20261221_155541/checkpoints/012000/pretrained_model"
+checkpoint="$repo_dir/outputs/train/pi05_lora_easy_20261222_112014/checkpoints/002000/pretrained_model"
 log_path="$repo_dir/outputs/eval/lora_checkpoints_$(date +%Y%m%d_%H%M%S).log"
 
 if [[ ! -f "$checkpoint/adapter_config.json" || ! -f "$checkpoint/adapter_model.safetensors" ]]; then

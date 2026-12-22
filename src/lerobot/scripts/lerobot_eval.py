@@ -236,14 +236,21 @@ def rollout(
 
     action_comparison = None
     if os.environ.get("FYP_LORA_ADAPTER"):
-        from lerobot.policies.pi05.action_comparison import ActionComparison
+        from lerobot.policies.pi05.action_comparison import ActionComparison, ActionOracle
 
         if env.num_envs != 1 or chunk_timing_path is None or not isinstance(policy, PeftModel):
             raise ValueError("LoRA action comparison requires a PEFT policy, chunk output and batch_size=1")
-        action_comparison = ActionComparison(
-            policy, chunk_timing_path.with_name("action_comparison.jsonl"),
-            chunk_timing_task, chunk_timing_episode,
-        )
+        oracle_mode = os.environ.get("FYP_LORA_ORACLE")
+        if oracle_mode is not None:
+            action_comparison = ActionOracle(
+                policy, chunk_timing_path.with_name("lora_oracle.jsonl"),
+                chunk_timing_task, chunk_timing_episode, oracle_mode,
+            )
+        else:
+            action_comparison = ActionComparison(
+                policy, chunk_timing_path.with_name("action_comparison.jsonl"),
+                chunk_timing_task, chunk_timing_episode,
+            )
 
     # Reset the policy, its processors and the environments. The processors matter: a step that
     # latches per-episode state -- e.g. ``RelativeActionsProcessorStep``'s cached anchor -- would
@@ -371,6 +378,8 @@ def rollout(
                 if timing_device.type == "cuda":
                     torch.cuda.synchronize(timing_device)
                 elapsed_ms = (time.perf_counter() - chunk_start) * 1000
+                if action_comparison is not None and isinstance(action_comparison, ActionOracle):
+                    action_comparison.record_latency(elapsed_ms)
                 with chunk_timing_path.open("a", newline="") as timing_file:
                     csv.writer(timing_file).writerow(
                         [chunk_timing_task, chunk_timing_episode, chunk_id, elapsed_ms]
@@ -461,7 +470,10 @@ def rollout(
                 episode_ends = np.ones_like(episode_ends, dtype=bool)
 
             if action_comparison is not None:
-                action_comparison.finish_step(bool(episode_ends[0]))
+                if isinstance(action_comparison, ActionOracle):
+                    action_comparison.finish_step(bool(episode_ends[0]), bool(successes[0]))
+                else:
+                    action_comparison.finish_step(bool(episode_ends[0]))
 
             if recording_datasets is not None and raw_observation is not None:
                 for env_idx in range(env.num_envs):

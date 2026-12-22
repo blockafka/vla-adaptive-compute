@@ -13,9 +13,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import json
 import logging
 import math
 from collections.abc import Iterator, Mapping
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -157,6 +159,45 @@ class EpisodeAwareSampler:
 
     def __len__(self) -> int:
         return self._num_frames
+
+
+class ScoredFrameSampler(EpisodeAwareSampler):
+    """Sample the lowest-MSE frames while keeping the original dataset intact."""
+
+    def __init__(self, *args, scores_path: Path, fraction: float, adapter_path: Path, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not 0 < fraction <= 1:
+            raise ValueError("frame_score_fraction must be in (0, 1]")
+
+        eligible = {EpisodeAwareSampler._frame_index(self, position) for position in range(self._num_frames)}
+        starts = args[0]
+        ends = args[1]
+        scores = {}
+        with scores_path.open() as file:
+            for line in file:
+                record = json.loads(line)
+                episode, frame = record["episode"], record["frame"]
+                if Path(record["adapter"]).resolve() != adapter_path.resolve():
+                    raise ValueError("Frame scores were produced by a different adapter")
+                if episode < 0 or episode >= len(starts) or frame < 0:
+                    raise ValueError(f"Invalid frame: episode={episode}, frame={frame}")
+                absolute = int(starts[episode]) + frame
+                if absolute >= int(ends[episode]):
+                    raise ValueError(f"Invalid frame: episode={episode}, frame={frame}")
+                index = self._absolute_to_relative[absolute] if self._absolute_to_relative is not None else absolute
+                if index not in eligible or index in scores or not math.isfinite(record["mse"]):
+                    raise ValueError(f"Invalid or duplicate score: episode={episode}, frame={frame}")
+                scores[index] = record["mse"]
+        if scores.keys() != eligible:
+            raise ValueError(f"Scores cover {len(scores)} of {len(eligible)} training frames")
+
+        count = max(1, int(len(scores) * fraction))
+        self._selected_indices = sorted(scores, key=lambda index: (scores[index], index))[:count]
+        self._num_frames = count
+        logger.info("Selected %d/%d frames; maximum MSE %.6f", count, len(scores), scores[self._selected_indices[-1]])
+
+    def _frame_index(self, position: int) -> int:
+        return self._selected_indices[position]
 
 
 def compute_sampler_state(step: int, num_frames: int, batch_size: int, num_processes: int) -> dict:

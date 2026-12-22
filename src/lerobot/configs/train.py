@@ -195,6 +195,10 @@ class TrainPipelineConfig(HubMixin):
     # Sample weighting configuration (e.g., for RA-BC training)
     sample_weighting: SampleWeightingConfig | None = None
 
+    # Optional per-frame scores for training on the lowest-error observations.
+    frame_scores_path: Path | None = None
+    frame_score_fraction: float = 0.5
+
     # Rename map for the observation to override the image and state keys
     rename_map: dict[str, str] = field(default_factory=dict)
     checkpoint_path: Path | None = field(init=False, default=None)
