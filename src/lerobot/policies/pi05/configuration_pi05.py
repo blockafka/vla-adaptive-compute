@@ -27,6 +27,28 @@ from ..rtc.configuration_rtc import RTCConfig
 DEFAULT_IMAGE_SIZE = 224
 
 
+def shallow_layer_indices(depth: int) -> tuple[int, ...]:
+    """Select the last layer in each equal group of the 18 original layers."""
+    if depth not in (3, 6):
+        raise ValueError(f"shallow_lora_depth must be 3 or 6, got {depth}")
+    stride = 18 // depth
+    return tuple(range(stride - 1, 18, stride))
+
+
+def shallow_lora_targets(depth: int) -> str:
+    """Build the LoRA targets. The last prefix layer only contributes K/V."""
+    layers = shallow_layer_indices(depth)
+    all_layers = "|".join(str(index) for index in layers)
+    prefix_output_layers = "|".join(str(index) for index in layers[:-1])
+    return (
+        rf".*\.(gemma_expert\.model\.layers\.({all_layers})\.self_attn\.(q|k|v|o)_proj"
+        rf"|gemma_expert\.model\.layers\.({all_layers})\.mlp\.(gate|up|down)_proj"
+        rf"|paligemma\.model\.language_model\.layers\.({all_layers})\.self_attn\.(k|v)_proj"
+        rf"|paligemma\.model\.language_model\.layers\.({prefix_output_layers})\.self_attn\.(q|o)_proj"
+        rf"|paligemma\.model\.language_model\.layers\.({prefix_output_layers})\.mlp\.(gate|up|down)_proj)"
+    )
+
+
 @PreTrainedConfig.register_subclass("pi05")
 @dataclass
 class PI05Config(PreTrainedConfig):
@@ -112,6 +134,7 @@ class PI05Config(PreTrainedConfig):
 
     # Finetuning settings
     shallow_lora: bool = False  # Use shallow prefix and action expert with LoRA
+    shallow_lora_depth: int = 6  # Number of kept layers in each stream
     shallow_lora_num_inference_steps: int = 10  # Denoising steps for the shallow path
     freeze_vision_encoder: bool = False  # Freeze only the vision encoder
     train_expert_only: bool = False  # Freeze entire VLM, train only action expert and projections

@@ -269,6 +269,10 @@ class PeftConfig:
     # Common values are r (alpha == rank) or 2*r.
     lora_alpha: int | None = None
 
+    # Override LoRA rank and alpha for matching module names.
+    rank_pattern: dict[str, int] | None = None
+    alpha_pattern: dict[str, int] | None = None
+
 
 @dataclass
 class JobConfig:

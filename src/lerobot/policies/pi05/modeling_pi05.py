@@ -78,17 +78,8 @@ from ..common.vla_utils import (
 )
 from ..pretrained import PreTrainedPolicy, RTCActionSelectKwargs, T
 from ..rtc.modeling_rtc import RTCProcessor
-from .configuration_pi05 import DEFAULT_IMAGE_SIZE, PI05Config
+from .configuration_pi05 import DEFAULT_IMAGE_SIZE, PI05Config, shallow_layer_indices, shallow_lora_targets
 from .memory import encode_video_with_mem, sample_observation_history
-
-SHALLOW_LAYERS = (2, 5, 8, 11, 14, 17)  # Zero-based indices shared by the prefix and action expert.
-_SHALLOW_LAYER_PATTERN = "|".join(str(index) for index in SHALLOW_LAYERS)
-_SHALLOW_PREFIX_OUTPUT_LAYERS = "|".join(str(index) for index in SHALLOW_LAYERS[:-1])
-SHALLOW_LORA_TARGETS = (
-    rf".*\.(gemma_expert\.model\.layers\.({_SHALLOW_LAYER_PATTERN})\.self_attn\.(q|k|v|o)_proj"
-    rf"|paligemma\.model\.language_model\.layers\.({_SHALLOW_LAYER_PATTERN})\.self_attn\.(k|v)_proj"
-    rf"|paligemma\.model\.language_model\.layers\.({_SHALLOW_PREFIX_OUTPUT_LAYERS})\.self_attn\.(q|o)_proj)"
-)
 
 
 def _prepare_trained_rtc_prefix(
@@ -664,6 +655,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         super().__init__()
         self.config = config
         self.rtc_processor = rtc_processor
+        self.shallow_layers = shallow_layer_indices(config.shallow_lora_depth)
 
         cache_modes = (config.visual_cache_random_half_refresh, config.visual_cache_ranked_refresh)
         if config.shallow_lora:
@@ -784,7 +776,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         if not self.config.shallow_lora:
             return False
         expert = self.paligemma_with_expert.gemma_expert.model
-        projection = expert.layers[SHALLOW_LAYERS[0]].self_attn.q_proj
+        projection = expert.layers[self.shallow_layers[0]].self_attn.q_proj
         return not getattr(projection, "disable_adapters", True)
 
     def _embed_one_image(self, img: torch.Tensor, img_mask: torch.Tensor) -> torch.Tensor:
@@ -952,10 +944,10 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                 position_ids=positions,
                 inputs_embeds=[prefix_embs, None],
                 use_cache=True,
-                prefix_layer_indices=SHALLOW_LAYERS,
+                prefix_layer_indices=self.shallow_layers,
             )
             velocity = self.denoise_step(
-                prefix_pad_masks, past_key_values, x_t, model_time, expert_layer_indices=SHALLOW_LAYERS
+                prefix_pad_masks, past_key_values, x_t, model_time, expert_layer_indices=self.shallow_layers
             )
             return F.mse_loss(u_t, velocity, reduction="none")
 
@@ -1130,6 +1122,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         else:
             noise = noise.to(device=device, dtype=torch.float32)
 
+        shallow_layers = self.shallow_layers if self.shallow_adapter_enabled() else None
         use_visual_cache = self.config.visual_cache_random_half_refresh or self.config.visual_cache_ranked_refresh
         if use_visual_cache:
             if bsize != 1:
@@ -1184,7 +1177,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                     past_key_values=None,
                     inputs_embeds=[prefix_embs, None],
                     use_cache=True,
-                    prefix_layer_indices=SHALLOW_LAYERS if self.shallow_adapter_enabled() else None,
+                    prefix_layer_indices=shallow_layers,
                 )
             finally:
                 if hook is not None:
@@ -1217,10 +1210,10 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         if return_prefix:
             return prefix_pad_masks, past_key_values
-        if self.shallow_adapter_enabled():
+        if shallow_layers is not None:
             return euler_integrate(
                 lambda x, t: self.denoise_step(
-                    prefix_pad_masks, past_key_values, x, t, expert_layer_indices=SHALLOW_LAYERS
+                    prefix_pad_masks, past_key_values, x, t, expert_layer_indices=shallow_layers
                 ),
                 noise,
                 self.config.shallow_lora_num_inference_steps,
@@ -2024,7 +2017,7 @@ class PI05Policy(PreTrainedPolicy):
     def _get_default_peft_targets(self) -> dict[str, Any]:
         """Return default PEFT target modules for PI0.5 fine-tuning."""
         if self.config.shallow_lora:
-            return {"target_modules": SHALLOW_LORA_TARGETS}
+            return {"target_modules": shallow_lora_targets(self.config.shallow_lora_depth)}
         # Unlike pi0, PI05Pytorch has no `state_proj`: state only enters the model through the
         # MEM-gated `proprio_history_proj` (handled separately below via `modules_to_save`).
         common_projections = "action_in_proj|action_out_proj|time_mlp_in|time_mlp_out"
@@ -2043,7 +2036,7 @@ class PI05Policy(PreTrainedPolicy):
         super()._validate_peft_config(peft_config)
         if self.config.shallow_lora and (
             peft_config.peft_type != "LORA"
-            or peft_config.target_modules != SHALLOW_LORA_TARGETS
+            or peft_config.target_modules != shallow_lora_targets(self.config.shallow_lora_depth)
             or peft_config.modules_to_save
             or peft_config.bias != "none"
         ):

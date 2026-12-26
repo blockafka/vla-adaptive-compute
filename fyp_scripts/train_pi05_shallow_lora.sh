@@ -11,30 +11,76 @@ export NCCL_IB_DISABLE=1
 # 每张卡各加载一份模型；batch_size 是每张卡的批大小。
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3}"
 IFS=',' read -ra gpus <<< "$CUDA_VISIBLE_DEVICES"
-batch_size="${BATCH_SIZE:-3}"
-steps="${STEPS:-12000}"
-output_dir="${OUTPUT_DIR:-$work_dir/lerobot/outputs/train/pi05_shallow_lora_$(date +%Y%m%d_%H%M%S)}"
+batch_size="${BATCH_SIZE:-6}"
+depth="${1:-6}"
+case "$depth" in
+  3)
+    job_name=pi05_shallow_lora_3layers
+    steps="${STEPS:-40000}"
+    warmup_steps=$((steps / 40))
+    save_freq=20000
+    ;;
+  6)
+    job_name=pi05_shallow_lora
+    steps="${STEPS:-171000}"
+    warmup_steps=4275
+    save_freq=57000
+    ;;
+  *) echo "用法：bash $0 [3|6]" >&2; exit 1 ;;
+esac
+
+output_dir="${OUTPUT_DIR:-$work_dir/lerobot/outputs/train/${job_name}_$(date +%Y%m%d_%H%M%S)}"
 mkdir -p "$(dirname -- "$output_dir")"
 echo "训练日志：${output_dir}.log"
 
-# LIBERO Object：把橙汁放进篮子，数据集 task_index=20 的全部 45 条轨迹。
-episodes='[807,829,832,835,837,848,854,866,870,880,898,923,926,979,1013,1041,1043,1044,1045,1046,1047,1049,1050,1073,1084,1093,1094,1114,1121,1122,1139,1146,1155,1157,1159,1160,1172,1173,1175,1177,1197,1200,1207,1218,1227]'
+if [[ "$depth" == 3 ]]; then
+  source_adapter="$work_dir/lerobot/outputs/train/pi05_shallow_lora_20261223_234115/checkpoints/080000/pretrained_model"
+  policy_path="${output_dir}_init"
+  if [[ ! -d "$policy_path" ]]; then
+    "$env_dir/bin/python" "$script_dir/init_pi05_shallow_lora.py" "$source_adapter" "$policy_path"
+  fi
+  episodes="$("$env_dir/bin/python" - "$source_adapter/train_config.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+source = json.loads(Path(sys.argv[1]).read_text())
+print(json.dumps(source["dataset"]["episodes"]))
+PY
+)"
+  training_args=(
+    --policy.use_peft=true
+    --policy.shallow_lora_num_inference_steps=1
+    --dataset.episodes="$episodes"
+  )
+else
+  policy_path="$work_dir/model/pi05_libero_finetuned_v044"
+  training_args=(
+    --peft.method_type=LORA
+    --peft.rank_pattern='{"q_proj":512,"k_proj":128,"v_proj":128,"o_proj":512,"gate_proj":256,"up_proj":256,"down_proj":256}'
+    --peft.alpha_pattern='{"q_proj":1024,"k_proj":256,"v_proj":256,"o_proj":1024,"gate_proj":512,"up_proj":512,"down_proj":512}'
+  )
+fi
 
 "$env_dir/bin/torchrun" --standalone --nproc-per-node="${#gpus[@]}" \
   "$env_dir/bin/lerobot-train" \
   --dataset.repo_id=lerobot/libero \
   --dataset.root="$work_dir/data/libero_lerobot" \
-  --dataset.episodes="$episodes" \
-  --policy.path="$work_dir/model/pi05_libero_finetuned_v044" \
+  --policy.path="$policy_path" \
   --policy.shallow_lora=true \
+  --policy.shallow_lora_depth="$depth" \
   --policy.gradient_checkpointing=false \
   --policy.compile_model=false \
+  --policy.optimizer_lr=2.5e-5 \
+  --policy.scheduler_warmup_steps="$warmup_steps" \
+  --policy.scheduler_decay_steps="$steps" \
+  --policy.scheduler_decay_lr=2.5e-6 \
   --policy.push_to_hub=false \
-  --peft.method_type=LORA \
-  --peft.r=128 \
-  --peft.lora_alpha=256 \
+  "${training_args[@]}" \
   --batch_size="$batch_size" \
   --steps="$steps" \
-  --save_freq=2000 \
+  --log_freq="${LOG_FREQ:-200}" \
+  --save_checkpoint="${SAVE_CHECKPOINT:-true}" \
+  --save_freq="$save_freq" \
   --output_dir="$output_dir" \
-  --job_name=pi05_shallow_lora 2>&1 | tee -a "${output_dir}.log"
+  --job_name="$job_name" 2>&1 | tee -a "${output_dir}.log"
