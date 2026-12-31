@@ -208,10 +208,14 @@ class EvalConfig:
     # Cap each episode at this many steps (the env's own limit still applies when lower).
     # For quick end-to-end checks such as CI; success rates from capped episodes are not meaningful.
     max_episode_steps: int | None = None
+    # Save an MP4 for each failed episode, ignoring max_episodes_rendered.
+    save_failed_videos: bool = False
 
     def __post_init__(self) -> None:
         if self.max_episodes_rendered < 0:
             raise ValueError("eval.max_episodes_rendered must be non-negative.")
+        if self.recording and self.save_failed_videos:
+            raise ValueError("eval.save_failed_videos cannot be combined with eval.recording.")
         if self.recording_repo_id is not None and not self.recording:
             raise ValueError("eval.recording_repo_id requires eval.recording=true.")
         if self.max_episode_steps is not None and self.max_episode_steps < 1:

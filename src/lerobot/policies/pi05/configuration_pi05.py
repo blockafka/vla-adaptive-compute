@@ -40,13 +40,14 @@ def shallow_lora_targets(depth: int) -> str:
     layers = shallow_layer_indices(depth)
     all_layers = "|".join(str(index) for index in layers)
     prefix_output_layers = "|".join(str(index) for index in layers[:-1])
-    return (
-        rf".*\.(gemma_expert\.model\.layers\.({all_layers})\.self_attn\.(q|k|v|o)_proj"
-        rf"|gemma_expert\.model\.layers\.({all_layers})\.mlp\.(gate|up|down)_proj"
-        rf"|paligemma\.model\.language_model\.layers\.({all_layers})\.self_attn\.(k|v)_proj"
-        rf"|paligemma\.model\.language_model\.layers\.({prefix_output_layers})\.self_attn\.(q|o)_proj"
-        rf"|paligemma\.model\.language_model\.layers\.({prefix_output_layers})\.mlp\.(gate|up|down)_proj)"
-    )
+    targets = [
+        rf"gemma_expert\.model\.layers\.({all_layers})\.self_attn\.(q|k|v|o)_proj",
+        rf"gemma_expert\.model\.layers\.({all_layers})\.mlp\.(gate|up|down)_proj",
+        rf"paligemma\.model\.language_model\.layers\.({all_layers})\.self_attn\.(k|v)_proj",
+        rf"paligemma\.model\.language_model\.layers\.({prefix_output_layers})\.self_attn\.(q|o)_proj",
+        rf"paligemma\.model\.language_model\.layers\.({prefix_output_layers})\.mlp\.(gate|up|down)_proj",
+    ]
+    return rf".*\.({'|'.join(targets)})"
 
 
 @PreTrainedConfig.register_subclass("pi05")

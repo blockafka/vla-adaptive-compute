@@ -5,6 +5,11 @@ import time
 
 import torch
 
+from .configuration_pi05 import shallow_layer_indices
+
+THREE_LAYER_ADAPTER = "shallow_3"
+SIX_LAYER_ADAPTER = "shallow_6"
+
 
 class ActionComparison:
     def __init__(self, policy, path, task, episode):
@@ -55,15 +60,15 @@ class ActionComparison:
 
 
 class ActionOracle:
-    """Run both paths for selection, or only the full path for the timing baseline."""
+    """Choose a path using its measured error against the full-path action."""
 
-    def __init__(self, policy, path, task, episode, mode):
+    def __init__(self, policy, path, task, episode, threshold):
         self.adapter = policy
         self.policy = policy.get_base_model()
         self.path = path
         self.task = task
         self.episode = episode
-        self.threshold = None if mode == "baseline" else float(mode)
+        self.threshold = float(threshold)
         self.chunk_id = 0
         self.executed = 0
         self.record = None
@@ -84,6 +89,18 @@ class ActionOracle:
             _, self.internal_ms = self.timed(lambda: self.prepare_chunk(observation))
         return policy._action_queue.popleft()
 
+    def predict_shallow(
+        self, observation: dict[str, torch.Tensor], noise: torch.Tensor, depth: int, adapter_name: str
+    ) -> tuple[torch.Tensor, float]:
+        """Run the specified shallow path."""
+        model = self.policy.model
+        try:
+            self.adapter.set_adapter(adapter_name, inference_mode=True)
+            model.shallow_layers = shallow_layer_indices(depth)
+            return self.timed(lambda: self.policy.predict_action_chunk(observation, noise=noise.clone())[:, :10])
+        except Exception as error:
+            raise RuntimeError(f"Failed to run the {depth}-layer LoRA path") from error
+
     def prepare_chunk(self, observation):
         policy = self.policy
         config = policy.config
@@ -96,30 +113,36 @@ class ActionOracle:
                 return policy.predict_action_chunk(observation, noise=noise.clone())[:, :10]
 
         full, full_ms = self.timed(full_forward)
-        shallow_ms = None
-        mse = None
-        chosen = "full"
-        actions = full
-        if self.threshold is not None:
-            shallow, shallow_ms = self.timed(
-                lambda: policy.predict_action_chunk(observation, noise=noise.clone())[:, :10]
-            )
-            mse = (full.float() - shallow.float()).square().mean().item()
-            if mse <= self.threshold:
-                chosen = "shallow"
-                actions = shallow
+        actions_6, shallow_ms = self.predict_shallow(observation, noise, 6, SIX_LAYER_ADAPTER)
+        actions_3, three_ms = self.predict_shallow(observation, noise, 3, THREE_LAYER_ADAPTER)
+
+        mse = (full.float() - actions_6.float()).square().mean().item()
+        mse_3 = (full.float() - actions_3.float()).square().mean().item()
+
+        if mse_3 <= self.threshold:
+            chosen, actions = THREE_LAYER_ADAPTER, actions_3
+        elif mse <= self.threshold:
+            chosen, actions = SIX_LAYER_ADAPTER, actions_6
+        else:
+            chosen, actions = "full", full
 
         self.executed = 0
         self.record = {
             "task": self.task, "episode": self.episode, "chunk_id": self.chunk_id,
             "threshold": self.threshold, "mse": mse, "path": chosen,
             "noise_ms": noise_ms, "full_ms": full_ms, "shallow_ms": shallow_ms,
-            "warmup": not self.path.exists(),
+            "mse_3": mse_3, "three_ms": three_ms, "warmup": not self.path.exists(),
         }
         policy._action_queue.extend(actions.transpose(0, 1))
 
     def record_latency(self, actual_ms):
-        chosen_ms = self.record["shallow_ms"] if self.record["path"] == "shallow" else self.record["full_ms"]
+        path = self.record["path"]
+        if path == THREE_LAYER_ADAPTER:
+            chosen_ms = self.record["three_ms"]
+        elif path == SIX_LAYER_ADAPTER:
+            chosen_ms = self.record["shallow_ms"]
+        else:
+            chosen_ms = self.record["full_ms"]
         self.record["actual_ms"] = actual_ms
         self.record["common_ms"] = actual_ms - self.internal_ms
         self.record["estimated_ms"] = self.record["common_ms"] + self.record["noise_ms"] + chosen_ms

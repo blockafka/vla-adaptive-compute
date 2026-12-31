@@ -53,6 +53,7 @@ import concurrent.futures as cf
 import csv
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -240,7 +241,7 @@ def rollout(
 
         if env.num_envs != 1 or chunk_timing_path is None or not isinstance(policy, PeftModel):
             raise ValueError("LoRA action comparison requires a PEFT policy, chunk output and batch_size=1")
-        oracle_mode = os.environ.get("FYP_LORA_ORACLE")
+        oracle_mode = os.environ.get("LORA_ORACLE_THRESHOLD")
         if oracle_mode is not None:
             action_comparison = ActionOracle(
                 policy, chunk_timing_path.with_name("lora_oracle.jsonl"),
@@ -576,6 +577,7 @@ def eval_policy(
     max_episode_steps: int | None = None,
     chunk_timing_path: Path | None = None,
     chunk_timing_task: str = "",
+    save_failed_videos: bool = False,
 ) -> dict:
     """
     Args:
@@ -583,6 +585,7 @@ def eval_policy(
         policy: The policy.
         n_episodes: The number of episodes to evaluate.
         max_episodes_rendered: Maximum number of episodes to render into videos.
+        save_failed_videos: Save a video for every failed episode, skipping successful episodes.
         videos_dir: Where to save rendered videos.
         return_episode_data: Whether to return episode data for online training. Incorporates the data into
             the "episodes" key of the returned dictionary.
@@ -591,8 +594,9 @@ def eval_policy(
     Returns:
         Dictionary with metrics and data regarding the rollouts.
     """
-    if max_episodes_rendered > 0 and not videos_dir:
-        raise ValueError("If max_episodes_rendered > 0, videos_dir must be provided.")
+    video_limit = n_episodes if save_failed_videos else max_episodes_rendered
+    if video_limit > 0 and not videos_dir:
+        raise ValueError("If evaluation videos are enabled, videos_dir must be provided.")
 
     # World-model policies (e.g. LingBot-VA) opt into predicted-video saving via their config.
     save_predicted_video = save_predicted_video or bool(
@@ -626,22 +630,15 @@ def eval_policy(
     all_seeds: list[int | None] = []
     episode_metrics: list[dict[str, float]] = []
     threads = []  # for video saving threads
-    n_episodes_rendered = 0  # for saving the correct number of videos
+    episode_videos: dict[int, str] = {}
 
     # Callback for visualization.
     def render_frame(env: gym.vector.VectorEnv):
-        # noqa: B023
-        if n_episodes_rendered >= max_episodes_rendered:
-            return
-        n_to_render_now = min(max_episodes_rendered - n_episodes_rendered, env.num_envs)
         if isinstance(env, gym.vector.SyncVectorEnv):
-            ep_frames.append(np.stack([env.envs[i].render() for i in range(n_to_render_now)]))  # noqa: B023
+            ep_frames.append(np.stack([env.envs[i].render() for i in range(n_to_render)]))
         elif hasattr(env, "call"):
             # Here we must render all frames and discard any we don't need.
-            ep_frames.append(np.stack(env.call("render")[:n_to_render_now]))
-
-    if max_episodes_rendered > 0:
-        video_paths: list[str] = []
+            ep_frames.append(np.stack(env.call("render")[:n_to_render]))
 
     if save_predicted_video:
         if not videos_dir:
@@ -667,10 +664,11 @@ def eval_policy(
     # we dont want progress bar when we use slurm, since it clutters the logs
     progbar = trange(n_batches, desc="Stepping through eval batches", disable=inside_slurm())
     for batch_ix in progbar:
+        first_episode = batch_ix * env.num_envs
+        n_to_render = min(env.num_envs, n_episodes - first_episode, video_limit - len(episode_videos))
         # Cache frames for rendering videos. Each item will be (b, h, w, c), and the list indexes the rollout
         # step.
-        if max_episodes_rendered > 0:
-            ep_frames: list[np.ndarray] = []
+        ep_frames: list[np.ndarray] = []
 
         if save_predicted_video:
             pred_latents: list[torch.Tensor] = []
@@ -690,7 +688,7 @@ def eval_policy(
             postprocessor=postprocessor,
             seeds=list(seeds) if seeds else None,
             return_observations=return_episode_data,
-            render_callback=render_frame if max_episodes_rendered > 0 else None,
+            render_callback=render_frame if n_to_render > 0 else None,
             recording_dir=recording_dir,
             env_features=env_features,
             recording_repo_id=recording_repo_id,
@@ -749,30 +747,27 @@ def eval_policy(
                 episode_data = {k: torch.cat([episode_data[k], this_episode_data[k]]) for k in episode_data}
 
         # Maybe render video for visualization.
-        if max_episodes_rendered > 0 and len(ep_frames) > 0:
+        if ep_frames:
             batch_stacked_frames = np.stack(ep_frames, axis=1)  # (b, t, *)
-            for stacked_frames, done_index in zip(
-                batch_stacked_frames, done_indices.flatten().tolist(), strict=False
-            ):
-                if n_episodes_rendered >= max_episodes_rendered:
-                    break
-                if videos_dir is None:  # already validated above
-                    raise ValueError("If max_episodes_rendered > 0, videos_dir must be provided.")
-
+            assert videos_dir is not None
+            fps = env.unwrapped.metadata["render_fps"]
+            for index, stacked_frames in enumerate(batch_stacked_frames):
+                if save_failed_videos and batch_successes[index]:
+                    continue
+                episode_ix = first_episode + index
+                video_path = videos_dir / f"eval_episode_{episode_ix}.mp4"
                 videos_dir.mkdir(parents=True, exist_ok=True)
-                video_path = videos_dir / f"eval_episode_{n_episodes_rendered}.mp4"
-                video_paths.append(str(video_path))
-                thread = threading.Thread(
-                    target=write_video,
-                    args=(
-                        str(video_path),
-                        stacked_frames[: done_index + 1],  # + 1 to capture the last observation
-                        env.unwrapped.metadata["render_fps"],
-                    ),
-                )
-                thread.start()
-                threads.append(thread)
-                n_episodes_rendered += 1
+                done_index = int(done_indices[index])
+                if save_failed_videos:
+                    # The first frame is the reset observation. Keep the frame after the final action.
+                    write_video(video_path, stacked_frames[: done_index + 2], fps)
+                else:
+                    thread = threading.Thread(
+                        target=write_video, args=(video_path, stacked_frames[: done_index + 1], fps)
+                    )
+                    thread.start()
+                    threads.append(thread)
+                episode_videos[episode_ix] = str(video_path)
 
         # Maybe save the policy's predicted (imagined) video for this batch's rollout.
         if save_predicted_video and len(pred_latents) > 0:
@@ -849,12 +844,14 @@ def eval_policy(
     for episode, metrics in zip(info["per_episode"], episode_metrics[:n_episodes], strict=True):
         if metrics:
             episode["metrics"] = metrics
+        if episode["episode_ix"] in episode_videos:
+            episode["video_path"] = episode_videos[episode["episode_ix"]]
 
     if return_episode_data:
         info["episodes"] = episode_data
 
-    if max_episodes_rendered > 0:
-        info["video_paths"] = video_paths
+    if video_limit > 0:
+        info["video_paths"] = list(episode_videos.values())
 
     if save_predicted_video:
         info["predicted_video_paths"] = predicted_video_paths
@@ -909,6 +906,53 @@ def _compile_episode_data(
     return data_dict
 
 
+def _validate_multi_depth_oracle(
+    cfg: EvalPipelineConfig, six_layer_adapter: str | None, three_layer_adapter: str
+) -> None:
+    from lerobot.policies.pi05.configuration_pi05 import PI05Config, shallow_lora_targets
+
+    policy_cfg = cfg.policy
+    if (
+        not isinstance(policy_cfg, PI05Config)
+        or not policy_cfg.shallow_lora
+        or policy_cfg.shallow_lora_depth != 6
+        or policy_cfg.compile_model
+    ):
+        raise ValueError("The multi-depth oracle requires an eager Pi05 policy configured for six-layer LoRA")
+    if (
+        policy_cfg.shallow_lora_num_inference_steps != 1
+        or policy_cfg.num_inference_steps != 10
+        or policy_cfg.n_action_steps != 10
+    ):
+        raise ValueError("The multi-depth oracle requires 1 shallow step, 10 full steps and 10 executed actions")
+    if not six_layer_adapter:
+        raise ValueError("The multi-depth oracle requires a six-layer adapter")
+    if cfg.env.max_parallel_tasks > 1:
+        raise ValueError("The multi-depth oracle requires sequential tasks per worker")
+
+    threshold = float(os.environ.get("LORA_ORACLE_THRESHOLD", ""))
+    if not math.isfinite(threshold) or threshold < 0:
+        raise ValueError("LORA_ORACLE_THRESHOLD must be finite and non-negative")
+
+    for depth, path in ((6, six_layer_adapter), (3, three_layer_adapter)):
+        metadata_path = Path(path) / "adapter_config.json"
+        if not metadata_path.is_file():
+            raise ValueError(f"The {depth}-layer LoRA requires a local {metadata_path}")
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        if (
+            metadata.get("peft_type") != "LORA"
+            or metadata.get("target_modules") != shallow_lora_targets(depth)
+            or metadata.get("bias") != "none"
+            or metadata.get("modules_to_save")
+        ):
+            raise ValueError(f"Expected a {depth}-layer Pi05 adapter with frozen base weights in {path}")
+        base_path = metadata.get("base_model_name_or_path")
+        if policy_cfg.pretrained_path and (
+            not base_path or Path(base_path).resolve() != Path(policy_cfg.pretrained_path).resolve()
+        ):
+            raise ValueError(f"The {depth}-layer Pi05 adapter uses a different base model")
+
+
 @parser.wrap()
 def eval_main(cfg: EvalPipelineConfig) -> None:
     logging.info(pformat(asdict(cfg)))
@@ -923,6 +967,13 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
     if cfg.output_dir is None:
         # EvalPipelineConfig.__post_init__ always assigns a default output_dir.
         raise ValueError("EvalPipelineConfig.output_dir is not set.")
+
+    adapter_path = os.environ.get("FYP_LORA_ADAPTER")
+    three_layer_adapter_path = os.environ.get("FYP_LORA_3_ADAPTER")
+    if os.environ.get("LORA_ORACLE_THRESHOLD") is not None and not three_layer_adapter_path:
+        raise ValueError("The LoRA oracle requires three-layer and six-layer adapters")
+    if three_layer_adapter_path:
+        _validate_multi_depth_oracle(cfg, adapter_path, three_layer_adapter_path)
 
     # Check device is available
     device = get_safe_torch_device(cfg.policy.device, log=True)
@@ -968,10 +1019,14 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
         rename_map=cfg.rename_map,
     )
 
-    adapter_path = os.environ.get("FYP_LORA_ADAPTER")
     if adapter_path:
         require_package("peft", extra="peft")
-        policy = PeftModel.from_pretrained(policy, adapter_path)
+        from lerobot.policies.pi05.action_comparison import SIX_LAYER_ADAPTER, THREE_LAYER_ADAPTER
+
+        policy = PeftModel.from_pretrained(policy, adapter_path, adapter_name=SIX_LAYER_ADAPTER)
+        if three_layer_adapter_path:
+            policy.load_adapter(three_layer_adapter_path, adapter_name=THREE_LAYER_ADAPTER, is_trainable=False)
+            policy.set_adapter(SIX_LAYER_ADAPTER, inference_mode=True)
 
     policy.eval()
 
@@ -1002,6 +1057,7 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
             postprocessor=postprocessor,
             n_episodes=cfg.eval.n_episodes,
             max_episodes_rendered=max_episodes_rendered,
+            save_failed_videos=cfg.eval.save_failed_videos,
             videos_dir=videos_dir,
             return_episode_data=False,
             start_seed=cfg.seed,
@@ -1082,6 +1138,7 @@ def eval_one(
     max_episode_steps: int | None = None,
     chunk_timing_path: Path | None = None,
     chunk_timing_task: str = "",
+    save_failed_videos: bool = False,
 ) -> TaskMetrics:
     """Evaluates one task_id of one suite using the provided vec env."""
 
@@ -1096,6 +1153,7 @@ def eval_one(
         postprocessor=postprocessor,
         n_episodes=n_episodes,
         max_episodes_rendered=max_episodes_rendered,
+        save_failed_videos=save_failed_videos,
         videos_dir=task_videos_dir,
         return_episode_data=return_episode_data,
         start_seed=start_seed,
@@ -1140,6 +1198,7 @@ def run_one(
     recording_repo_id: str | None = None,
     recording_private: bool = False,
     max_episode_steps: int | None = None,
+    save_failed_videos: bool = False,
 ):
     """
     Run eval_one for a single (task_group, task_id, env).
@@ -1167,6 +1226,7 @@ def run_one(
         postprocessor=postprocessor,
         n_episodes=n_episodes,
         max_episodes_rendered=max_episodes_rendered,
+        save_failed_videos=save_failed_videos,
         videos_dir=task_videos_dir,
         return_episode_data=return_episode_data,
         start_seed=start_seed,
@@ -1181,7 +1241,7 @@ def run_one(
         chunk_timing_task=f"{task_group}/{task_id}",
     )
 
-    if max_episodes_rendered > 0:
+    if max_episodes_rendered > 0 or save_failed_videos:
         metrics.setdefault("video_paths", [])
     metrics.setdefault("predicted_video_paths", [])
     return task_group, task_id, metrics
@@ -1216,6 +1276,7 @@ def eval_policy_all(
     start_seed: int | None = None,
     max_parallel_tasks: int = 1,
     max_episode_steps: int | None = None,
+    save_failed_videos: bool = False,
 ) -> dict:
     """
     Evaluate a nested `envs` dict: {task_group: {task_id: vec_env}}.
@@ -1268,6 +1329,7 @@ def eval_policy_all(
         postprocessor=postprocessor,
         n_episodes=n_episodes,
         max_episodes_rendered=max_episodes_rendered,
+        save_failed_videos=save_failed_videos,
         videos_dir=videos_dir,
         return_episode_data=return_episode_data,
         start_seed=start_seed,
