@@ -1,16 +1,26 @@
 #!/usr/bin/env python3
-"""在指定时间范围内等待四张 GPU 空闲，然后执行一次命令。"""
+"""在指定时间范围内等待目标 GPU 空闲，然后执行一次命令。"""
 
 import subprocess
 import time
 from datetime import datetime
 
-# 按本机时间填写；命令在运行本脚本时所在的目录执行。
-START_TIME = "2026-12-21 21:00:00"
-END_TIME = "2026-12-22 23:00:00"
-COMMAND = "bash run_pi05_lora_oracle.sh"
+GPU_IDS = ("0", "1")
 
-def four_gpus_idle():
+# 按本机时间填写。
+START_TIME = "2026-12-29 00:00:00"
+END_TIME = "2026-12-29 23:00:00"
+COMMAND = (
+    "cd /home/fyp/work/iros2027/work/lerobot && "
+    f"CUDA_VISIBLE_DEVICES={','.join(GPU_IDS)} bash fyp_scripts/eval_pi05_4gpus.sh "
+    "--devices cuda:0 cuda:1 --episodes 5 "
+    "--compare-lora-6 outputs/train/pi05_shallow_lora_20261224_162819/checkpoints/171000/pretrained_model "
+    "--compare-lora-3 outputs/train/pi05_shallow_lora_3layers_20261228_003000/checkpoints/073250/pretrained_model "
+    "--lora-oracle-threshold 0.10"
+)
+
+
+def busy_gpu_processes() -> list[str]:
     gpu_output = subprocess.check_output(
         ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"], text=True
     )
@@ -18,14 +28,14 @@ def four_gpus_idle():
     for line in gpu_output.splitlines():
         index, uuid = line.split(",", 1)
         gpus[index.strip()] = uuid.strip()
-    if not all(str(index) in gpus for index in range(4)):
-        raise RuntimeError("没有找到 GPU 0、1、2、3")
+    if not all(index in gpus for index in GPU_IDS):
+        raise RuntimeError(f"没有找到目标 GPU {', '.join(GPU_IDS)}")
 
     process_output = subprocess.check_output(
         ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader"],
         text=True,
     )
-    target_uuids = {gpus[str(index)] for index in range(4)}
+    target_uuids = {gpus[index] for index in GPU_IDS}
     busy_processes = [
         line for line in process_output.splitlines()
         if line.split(",", 1)[0].strip() in target_uuids
@@ -44,14 +54,14 @@ def main():
 
     while datetime.now() < end:
         try:
-            busy_processes = four_gpus_idle()
+            busy_processes = busy_gpu_processes()
         except (subprocess.SubprocessError, OSError, RuntimeError, ValueError) as error:
             print(f"查询 GPU 失败，本次不启动：{error}", flush=True)
         else:
             if not busy_processes:
                 if datetime.now() >= end:
                     break
-                print(f"{datetime.now():%F %T} 四张卡空闲，开始执行：{COMMAND}", flush=True)
+                print(f"{datetime.now():%F %T} GPU {', '.join(GPU_IDS)} 空闲，开始执行：{COMMAND}", flush=True)
                 return subprocess.call(COMMAND, shell=True, executable="/bin/bash")
             print(f"{datetime.now():%F %T} GPU 仍有计算进程：{busy_processes}", flush=True)
 
